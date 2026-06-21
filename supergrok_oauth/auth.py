@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import webbrowser
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -28,6 +29,8 @@ class SuperGrokOAuth:
         self.access_token = None
         self.refresh_token = None
         self.token_endpoint = None
+        self.expires_at = None          # datetime (UTC)
+        self.refresh_expires_at = None  # optional
 
     def _discover(self):
         resp = requests.get(XAI_OAUTH_DISCOVERY_URL, timeout=15)
@@ -111,11 +114,31 @@ class SuperGrokOAuth:
         tokens = token_resp.json()
 
         self.access_token = tokens["access_token"]
-        self.refresh_token = tokens["refresh_token"]
+        self.refresh_token = tokens.get("refresh_token")
         self.token_endpoint = discovery["token_endpoint"]
 
+        self._parse_and_store_expiry(tokens)
         self._save_tokens()
         print("Login successful! Tokens saved.")
+
+    def _parse_and_store_expiry(self, tokens: dict):
+        """Parse expires_in and compute expires_at (UTC)."""
+        now = datetime.now(timezone.utc)
+
+        if "expires_in" in tokens:
+            try:
+                expires_in = int(tokens["expires_in"])
+                self.expires_at = now + timedelta(seconds=expires_in)
+            except (ValueError, TypeError):
+                self.expires_at = None
+
+        # Optional: some providers return refresh_token_expires_in
+        if "refresh_token_expires_in" in tokens:
+            try:
+                rti = int(tokens["refresh_token_expires_in"])
+                self.refresh_expires_at = now + timedelta(seconds=rti)
+            except (ValueError, TypeError):
+                self.refresh_expires_at = None
 
     def _save_tokens(self):
         self.auth_path.parent.mkdir(parents=True, exist_ok=True)
@@ -124,6 +147,11 @@ class SuperGrokOAuth:
             "refresh_token": self.refresh_token,
             "token_endpoint": self.token_endpoint,
         }
+        if self.expires_at:
+            data["expires_at"] = self.expires_at.isoformat()
+        if self.refresh_expires_at:
+            data["refresh_expires_at"] = self.refresh_expires_at.isoformat()
+
         self.auth_path.write_text(json.dumps(data, indent=2))
         os.chmod(self.auth_path, 0o600)
 
@@ -134,11 +162,39 @@ class SuperGrokOAuth:
         self.access_token = data.get("access_token")
         self.refresh_token = data.get("refresh_token")
         self.token_endpoint = data.get("token_endpoint")
+
+        if "expires_at" in data:
+            try:
+                self.expires_at = datetime.fromisoformat(data["expires_at"])
+            except Exception:
+                self.expires_at = None
+        else:
+            self.expires_at = None
+
+        if "refresh_expires_at" in data:
+            try:
+                self.refresh_expires_at = datetime.fromisoformat(data["refresh_expires_at"])
+            except Exception:
+                self.refresh_expires_at = None
+        else:
+            self.refresh_expires_at = None
+
         return bool(self.access_token and self.refresh_token)
+
+    def needs_refresh(self, buffer_seconds: int = 300) -> bool:
+        """Return True if the access token is missing or will expire soon."""
+        if not self.access_token:
+            return True
+        if not self.expires_at:
+            return False  # Unknown expiry — assume still valid until 401
+
+        now = datetime.now(timezone.utc)
+        return (self.expires_at - now).total_seconds() < buffer_seconds
 
     def refresh(self):
         if not self.refresh_token or not self.token_endpoint:
             return False
+
         resp = requests.post(
             self.token_endpoint,
             data={
@@ -150,9 +206,11 @@ class SuperGrokOAuth:
         )
         if resp.status_code != 200:
             return False
+
         tokens = resp.json()
         self.access_token = tokens["access_token"]
         self.refresh_token = tokens.get("refresh_token", self.refresh_token)
+        self._parse_and_store_expiry(tokens)
         self._save_tokens()
         return True
 
@@ -160,4 +218,13 @@ class SuperGrokOAuth:
         if not self.access_token:
             if not self._load_tokens():
                 self.login()
+
+        # Proactive refresh for v0.2.0
+        if self.needs_refresh():
+            if self.refresh():
+                pass  # successfully refreshed
+            else:
+                # Fall back to full login if refresh fails
+                self.login()
+
         return self.access_token
