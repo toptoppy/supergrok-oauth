@@ -29,8 +29,8 @@ class SuperGrokOAuth:
         self.access_token = None
         self.refresh_token = None
         self.token_endpoint = None
-        self.expires_at = None          # datetime (UTC)
-        self.refresh_expires_at = None  # optional
+        self.expires_at = None
+        self.refresh_expires_at = None
 
     def _discover(self):
         resp = requests.get(XAI_OAUTH_DISCOVERY_URL, timeout=15)
@@ -50,7 +50,8 @@ class SuperGrokOAuth:
         )
         return verifier, challenge
 
-    def login(self):
+    def _build_auth_url(self):
+        """Return (auth_url, verifier, state) for manual or browser flow."""
         discovery = self._discover()
         verifier, challenge = self._pkce()
         state = secrets.token_urlsafe(16)
@@ -66,46 +67,75 @@ class SuperGrokOAuth:
         }
 
         auth_url = f"{discovery['authorization_endpoint']}?{urlencode(params)}"
+        return auth_url, verifier, state, discovery["token_endpoint"]
+
+    def login(self, manual: bool = False):
+        """Perform OAuth login.
+
+        If manual=True, print the URL and wait for the user to paste the code.
+        Useful for headless / SSH / container environments.
+        """
+        auth_url, verifier, state, token_endpoint = self._build_auth_url()
+
         print("Opening browser for login...")
-        print(f"If it does not open automatically, visit: {auth_url}")
-        webbrowser.open(auth_url)
+        print(f"If it does not open automatically, visit:\n{auth_url}\n")
 
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(s):
-                if s.path.startswith(XAI_OAUTH_REDIRECT_PATH):
-                    query = parse_qs(urlparse(s.path).query)
-                    self._auth_error = query.get("error", [None])[0]
-                    self._auth_code = query.get("code", [None])[0]
-                    self._auth_state = query.get("state", [None])[0]
-                    s.send_response(200)
-                    s.end_headers()
-                    if self._auth_error:
-                        s.wfile.write(b"Login failed. You can close this window.")
+        if not manual:
+            try:
+                webbrowser.open(auth_url)
+            except Exception:
+                print("Could not open browser automatically.")
+
+        code = None
+        if manual:
+            print("Paste the full callback URL or just the 'code' parameter after you authorize:")
+            user_input = input("Code or callback URL: ").strip()
+            # Try to extract code if full URL was pasted
+            if "code=" in user_input:
+                qs = parse_qs(urlparse(user_input).query)
+                code = qs.get("code", [None])[0]
+            else:
+                code = user_input
+        else:
+            # Browser flow (existing)
+            class Handler(BaseHTTPRequestHandler):
+                def do_GET(s):
+                    if s.path.startswith(XAI_OAUTH_REDIRECT_PATH):
+                        query = parse_qs(urlparse(s.path).query)
+                        self._auth_error = query.get("error", [None])[0]
+                        self._auth_code = query.get("code", [None])[0]
+                        self._auth_state = query.get("state", [None])[0]
+                        s.send_response(200)
+                        s.end_headers()
+                        if self._auth_error:
+                            s.wfile.write(b"Login failed. You can close this window.")
+                        else:
+                            s.wfile.write(b"Login successful. You can close this window.")
                     else:
-                        s.wfile.write(b"Login successful. You can close this window.")
-                else:
-                    s.send_response(404)
-                    s.end_headers()
+                        s.send_response(404)
+                        s.end_headers()
 
-        server = HTTPServer((XAI_OAUTH_REDIRECT_HOST, XAI_OAUTH_REDIRECT_PORT), Handler)
-        server.handle_request()
-        server.server_close()
+            server = HTTPServer((XAI_OAUTH_REDIRECT_HOST, XAI_OAUTH_REDIRECT_PORT), Handler)
+            server.handle_request()
+            server.server_close()
 
-        if getattr(self, "_auth_error", None):
-            raise RuntimeError(f"OAuth login failed: {self._auth_error}")
-        if getattr(self, "_auth_state", None) != state:
-            raise RuntimeError("OAuth login failed: state mismatch")
-        if not getattr(self, "_auth_code", None):
+            if getattr(self, "_auth_error", None):
+                raise RuntimeError(f"OAuth login failed: {self._auth_error}")
+            if getattr(self, "_auth_state", None) != state:
+                raise RuntimeError("OAuth login failed: state mismatch")
+            code = getattr(self, "_auth_code", None)
+
+        if not code:
             raise RuntimeError("Failed to get authorization code")
 
-        # Exchange code for tokens
+        # Exchange code
         token_resp = requests.post(
-            discovery["token_endpoint"],
+            token_endpoint,
             data={
                 "grant_type": "authorization_code",
                 "client_id": XAI_OAUTH_CLIENT_ID,
-                "code": self._auth_code,
-                "redirect_uri": params["redirect_uri"],
+                "code": code,
+                "redirect_uri": f"http://{XAI_OAUTH_REDIRECT_HOST}:{XAI_OAUTH_REDIRECT_PORT}{XAI_OAUTH_REDIRECT_PATH}",
                 "code_verifier": verifier,
             },
             timeout=30,
@@ -115,14 +145,17 @@ class SuperGrokOAuth:
 
         self.access_token = tokens["access_token"]
         self.refresh_token = tokens.get("refresh_token")
-        self.token_endpoint = discovery["token_endpoint"]
+        self.token_endpoint = token_endpoint
 
         self._parse_and_store_expiry(tokens)
         self._save_tokens()
         print("Login successful! Tokens saved.")
 
+    def login_manual(self):
+        """Convenience method for headless environments."""
+        return self.login(manual=True)
+
     def _parse_and_store_expiry(self, tokens: dict):
-        """Parse expires_in and compute expires_at (UTC)."""
         now = datetime.now(timezone.utc)
 
         if "expires_in" in tokens:
@@ -132,7 +165,6 @@ class SuperGrokOAuth:
             except (ValueError, TypeError):
                 self.expires_at = None
 
-        # Optional: some providers return refresh_token_expires_in
         if "refresh_token_expires_in" in tokens:
             try:
                 rti = int(tokens["refresh_token_expires_in"])
@@ -182,12 +214,10 @@ class SuperGrokOAuth:
         return bool(self.access_token and self.refresh_token)
 
     def needs_refresh(self, buffer_seconds: int = 300) -> bool:
-        """Return True if the access token is missing or will expire soon."""
         if not self.access_token:
             return True
         if not self.expires_at:
-            return False  # Unknown expiry — assume still valid until 401
-
+            return False
         now = datetime.now(timezone.utc)
         return (self.expires_at - now).total_seconds() < buffer_seconds
 
@@ -219,12 +249,10 @@ class SuperGrokOAuth:
             if not self._load_tokens():
                 self.login()
 
-        # Proactive refresh for v0.2.0
         if self.needs_refresh():
             if self.refresh():
-                pass  # successfully refreshed
+                pass
             else:
-                # Fall back to full login if refresh fails
                 self.login()
 
         return self.access_token
