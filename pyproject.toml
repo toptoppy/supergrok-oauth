@@ -1,6 +1,6 @@
 [project]
 name = "supergrok-oauth"
-version = "0.1.0"
+version = "0.2.0"
 description = "Standalone SuperGrok OAuth client for the xAI Grok API"
 readme = "README.md"
 license = "MIT"
