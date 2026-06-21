@@ -22,3 +22,13 @@ All notable changes to this project will be documented in this file.
 ### Planned
 
 - Add model listing support using the xAI `/v1/models` endpoint when OAuth entitlement allows it.
+
+## Next Technical Milestone
+
+### v0.2.0 - Model Discovery And Token Metadata
+
+- Add `supergrok models` to list available models from the xAI `/v1/models` endpoint.
+- Display known chat/image/video model categories when live model discovery is unavailable.
+- Store token expiry metadata when xAI returns `expires_in`.
+- Refresh tokens before expiration instead of only retrying after a `401` response.
+- Improve remote/headless login support for SSH, containers, and browser-only environments.

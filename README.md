@@ -187,6 +187,16 @@ Run `supergrok` again to complete a fresh browser login. If the issue persists, 
 - Add a model listing command, such as `supergrok models`, using the xAI `/v1/models` endpoint when OAuth entitlement allows it.
 - Explore image/video endpoints for known non-chat models while keeping the current client focused on chat completions.
 
+## Next Technical Milestone
+
+`v0.2.0` will focus on model discovery and token metadata:
+
+- Add `supergrok models` for live model listing.
+- Add a fallback display for known model examples.
+- Store token expiry metadata when available.
+- Refresh tokens before expiration.
+- Improve remote/headless OAuth login support.
+
 ## Related References
 
 - Hermes Agent xAI Grok OAuth guide: https://github.com/NousResearch/hermes-agent/blob/main/website/docs/guides/xai-grok-oauth.md
